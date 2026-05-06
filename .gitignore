@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+workspaces/
+file_index/
+config.yaml
