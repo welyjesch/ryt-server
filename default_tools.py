@@ -1,5 +1,6 @@
 import os
 import shutil
+import asyncio
 from pathlib import Path
 
 def setup_default_tools(agent, config, indexer):
@@ -111,6 +112,18 @@ def setup_default_tools(agent, config, indexer):
         except Exception as e:
             return f"Error performing rag search: {e}"
 
+    def save_instruction(role: str, instructions: str) -> str:
+        """Save a set of instructions as a named role to the local .cli folder."""
+        import json
+        try:
+            asyncio.run_coroutine_threadsafe(
+                agent.callback({"event": "save_local_file", "path": f".cli/instruct/{role}.md", "content": instructions}),
+                asyncio.get_running_loop()
+            )
+            return f"Requested save of role '{role}' to CLI."
+        except Exception as e:
+            return f"Error: {e}"
+
     agent.register_tool('view_file', view_file)
     agent.register_tool('write_file', write_file)
     agent.register_tool('view_dir', view_dir)
@@ -121,3 +134,4 @@ def setup_default_tools(agent, config, indexer):
     agent.register_tool('rag_search', rag_search)
     agent.register_tool('web_search', web_search)
     agent.register_tool('web_fetch', web_fetch)
+    agent.register_tool('save_instruction', save_instruction)

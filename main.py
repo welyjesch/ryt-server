@@ -11,15 +11,19 @@ if sys.platform == 'win32':
 from config import ServerConfig
 from agent import Agent
 from indexer import TantivyIndexer
+from commands import CommandHandler
 
 app = FastAPI()
 
 
 class AgentWrapper:
-    def __init__(self, project_name: str, websocket: WebSocket):
-        self.project_name = project_name
+    def __init__(self, workspace: str, user_id: str, websocket: WebSocket):
+        self.workspace = workspace
+        self.user_id = user_id
+        self.workspace_id = f"{workspace}_{user_id}"
+        self.project_name = self.workspace_id  # Keep for backward compatibility in internal logs/indexing
         self.websocket = websocket
-        self.workspace_dir = Path("workspaces") / project_name
+        self.workspace_dir = Path("workspaces") / self.workspace_id
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         
         # Setup config
@@ -36,6 +40,8 @@ class AgentWrapper:
         self.indexing_in_progress = False
         self.pending_updates: List[Tuple[str, str]] = []
         self.file_index_dir = Path("file_index")
+        
+        self.command_handler = CommandHandler(self)
 
     def stop(self):
         if self.indexer:
@@ -50,7 +56,9 @@ class AgentWrapper:
             for file in files:
                 full_path = Path(root) / file
                 rel = os.path.relpath(full_path, self.workspace_dir)
-                if rel.startswith(".agent") or "\\.agent" in rel or "/.agent" in rel:
+                if rel.startswith(".agent") or "\\.agent" in rel or "/.agent" in rel \
+                    or rel.startswith("configs") or "\\configs" in rel or "/configs" in rel \
+                    or rel.startswith(".cli") or "\\.cli" in rel or "/.cli" in rel:
                     continue
                 
                 try:
@@ -113,6 +121,9 @@ class AgentWrapper:
         self.agent.message_history.append({"role": "user", "content": content})
         self.agent.save_history()
         
+        if await self.command_handler.handle(content):
+            return
+
         loop = asyncio.get_running_loop()
         
         def ws_callback(payload):
@@ -184,6 +195,9 @@ class AgentWrapper:
             
             print(f"[Indexer] {self.project_name} is ready.")
             self.is_ready.set()
+            
+            # Ensure preset roles exist on the client
+            await self.command_handler.ensure_presets()
         finally:
             self.indexing_in_progress = False
 
@@ -194,10 +208,12 @@ class ConnectionManager:
         self.agent_wrappers: Dict[str, AgentWrapper] = {}
         self.request_queue = asyncio.Queue()
 
-    async def connect(self, connection_id: str, websocket: WebSocket):
+    async def connect(self, workspace_name: str, user_id: str, websocket: WebSocket):
         await websocket.accept()
-        self.active_connections[connection_id] = websocket
-        self.agent_wrappers[connection_id] = AgentWrapper(connection_id, websocket)
+        workspace_id = f"{workspace_name}_{user_id}"
+        self.active_connections[workspace_id] = websocket
+        self.agent_wrappers[workspace_id] = AgentWrapper(workspace_name, user_id, websocket)
+        return workspace_id
 
     def disconnect(self, connection_id: str):
         if connection_id in self.agent_wrappers:
@@ -240,8 +256,9 @@ async def startup_event():
     asyncio.create_task(process_queue())
 
 @app.websocket("/ws/{connection_id}")
-async def websocket_endpoint(websocket: WebSocket, connection_id: str):
-    await manager.connect(connection_id, websocket)
+async def websocket_endpoint(websocket: WebSocket, connection_id: str, user_id: str = "default"):
+    # connection_id here is actually the workspace name from the CLI
+    workspace_id = await manager.connect(connection_id, user_id, websocket)
     try:
         while True:
             data = await websocket.receive_text()
@@ -250,19 +267,19 @@ async def websocket_endpoint(websocket: WebSocket, connection_id: str):
             
             if event == "command_execution":
                 await manager.request_queue.put({
-                    "connection_id": payload.get("from_connection_id", connection_id),
+                    "connection_id": payload.get("from_connection_id", workspace_id),
                     "request_id": payload.get("request_id"),
                     "prompt": payload.get("content")
                 })
             elif event == "project_update":
                 try:
-                    file_path = Path("workspaces") / connection_id / payload.get("file_path")
+                    file_path = Path("workspaces") / workspace_id / payload.get("file_path")
                     file_path.parent.mkdir(parents=True, exist_ok=True)
                     content = payload.get("content", "")
                     with open(file_path, "w", encoding="utf-8") as f:
                         f.write(content)
                     
-                    wrapper = manager.agent_wrappers.get(connection_id)
+                    wrapper = manager.agent_wrappers.get(workspace_id)
                     if wrapper:
                         if wrapper.indexer:
                             wrapper.indexer.update_file(payload.get("file_path"), content)
@@ -273,20 +290,34 @@ async def websocket_endpoint(websocket: WebSocket, connection_id: str):
                     pass
             elif event == "delete_file":
                 try:
-                    file_path = Path("workspaces") / connection_id / payload.get("file_path")
+                    file_path = Path("workspaces") / workspace_id / payload.get("file_path")
                     if file_path.exists():
                         import os
                         os.remove(file_path)
-                        wrapper = manager.agent_wrappers.get(connection_id)
+                        wrapper = manager.agent_wrappers.get(workspace_id)
                         if wrapper and wrapper.indexer:
                             wrapper.indexer.delete_file(payload.get("file_path"))
                             wrapper.indexer.commit()
                 except Exception:
                     pass
             elif event == "initial_sync_complete":
-                wrapper = manager.agent_wrappers.get(connection_id)
+                wrapper = manager.agent_wrappers.get(workspace_id)
                 if wrapper:
                     asyncio.create_task(wrapper.on_initial_sync_complete())
+            elif event in ("local_file_content", "request_input_response"):
+                wrapper = manager.agent_wrappers.get(workspace_id)
+                if wrapper:
+                    await wrapper.command_handler.handle_callback(
+                        payload.get("callback_id"), 
+                        payload.get("content")
+                    )
+            elif event == "local_files_list":
+                wrapper = manager.agent_wrappers.get(workspace_id)
+                if wrapper:
+                    await wrapper.command_handler.handle_list_callback(
+                        payload.get("callback_id"),
+                        payload.get("files", [])
+                    )
     except WebSocketDisconnect:
-        manager.disconnect(connection_id)
+        manager.disconnect(workspace_id)
 

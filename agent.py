@@ -5,6 +5,7 @@ import sys
 import os
 import importlib.util
 from typing import Dict, Any
+from pathlib import Path
 from prompt_toolkit import PromptSession
 from config import ServerConfig
 
@@ -84,12 +85,14 @@ class Agent:
         return tools_list
 
     def load_history(self):
-        if self.config.message_history_path.exists():
+        if self.config.message_history_path and Path(self.config.message_history_path).exists():
             try:
                 with open(self.config.message_history_path, 'r', encoding='utf-8') as f:
                     self.message_history = json.load(f)
             except Exception:
-                pass
+                self.message_history = []
+        else:
+            self.message_history = []
 
     def save_history(self):
         with open(self.config.message_history_path, 'w', encoding='utf-8') as f:
